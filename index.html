@@ -392,6 +392,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   </div>
 </div>
 
+<div class="modal-backdrop step-hidden" id="modal-gastos-grupales">
+  <div class="modal-box">
+    <h3>¿Qué gastos grupales incluimos?</h3>
+    <p class="hint">Las ventas cargadas no cubren el mes completo (<span id="gastos-grupales-detalle"></span>). ¿Querés el gasto grupal proporcional a esos días, o el del mes completo (por ejemplo, si ya sabés que no vas a vender más este mes pero el gasto va a ser el mismo)?</p>
+    <div class="modal-actions">
+      <button type="button" class="btn-omitir" id="btn-gastos-proporcional">Solo lo proporcional</button>
+      <button type="button" class="btn-continuar" id="btn-gastos-completo">Mes completo</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (function(){
   // ---------- Utilidades comunes ----------
@@ -574,7 +585,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   const GOOGLE_SHEET_ID = '1kjkSXWw3WixShdlS3aGVRCbOhPOwm0Ko8JBSFN-maZ8';
   // Hoja aparte con el tarifario de flex por zona/código postal (no hace falta combinarla
   // con la principal) — debe estar compartida como "Cualquiera con el enlace puede ver".
-  const GOOGLE_SHEET_ID_LOGISTICA = '10RjrSLt-xhAqIsjB6MKorW9oPxWaNuUl';
+  const GOOGLE_SHEET_ID_LOGISTICA = '1G6d-1fjP_0P-q87lEOtE41-E4iJfM1HY';
 
   // Desde el 14/8/2026 rige un 15% de descuento en la logística de flex — el tarifario
   // por zona ya tiene los precios nuevos. Para ventas ANTERIORES a esa fecha, el costo
@@ -2688,6 +2699,36 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     });
   }
 
+  // Modal de gastos grupales: se muestra solo cuando el período de ventas del reporte no
+  // cubre el/los mes/es completo/s (quedó algo prorrateado por días). Devuelve true si el
+  // usuario elige tomar el gasto grupal íntegro del mes (p. ej. porque dejó de vender antes
+  // de fin de mes por haber llegado a un límite, pero el gasto grupal del mes ya lo conoce
+  // completo), o false si prefiere mantener el prorrateo por días cubiertos (comportamiento
+  // de siempre).
+  function mostrarModalGastosGrupales(mesesParciales){
+    return new Promise((resolve) => {
+      const modal = document.getElementById('modal-gastos-grupales');
+      const detalle = document.getElementById('gastos-grupales-detalle');
+      const btnCompleto = document.getElementById('btn-gastos-completo');
+      const btnProporcional = document.getElementById('btn-gastos-proporcional');
+      detalle.textContent = mesesParciales.map(m => {
+        const nombre = m.mes.charAt(0).toUpperCase() + m.mes.slice(1);
+        return `${nombre}: ${m.diasCubiertos}/${m.diasEnMes} días`;
+      }).join(', ');
+      modal.classList.remove('step-hidden');
+
+      function limpiar(){
+        modal.classList.add('step-hidden');
+        btnCompleto.removeEventListener('click', onCompleto);
+        btnProporcional.removeEventListener('click', onProporcional);
+      }
+      function onCompleto(){ limpiar(); resolve(true); }
+      function onProporcional(){ limpiar(); resolve(false); }
+      btnCompleto.addEventListener('click', onCompleto);
+      btnProporcional.addEventListener('click', onProporcional);
+    });
+  }
+
   function ocultarError(){ errorBox.classList.remove('show'); }
   function actualizarEstadoConexion(tipo, texto){
     statusConexion.classList.remove('step-hidden');
@@ -2898,9 +2939,20 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         unificado = { resumen: combinadoUnificado.resumen, resumenTerceros: combinadoUnificado.resumenTerceros };
       }
 
-      // Gastos grupales del mes (opcional): según qué cuenta(s) eligió y qué mes cubren las ventas
+      // Gastos grupales del mes (opcional): según qué cuenta(s) eligió y qué mes cubren las ventas.
+      // Si el período de ventas no cubre el mes completo, se le pregunta al usuario si
+      // prefiere tomar el gasto grupal íntegro de ese mes (porque ya conoce el gasto total
+      // aunque haya dejado de vender antes) o solo la parte proporcional a los días
+      // cubiertos (comportamiento por defecto, de siempre).
       let gastoGrupalInfo = null;
-      const meses = mesesDeVentas(cuentas);
+      let meses = mesesDeVentas(cuentas);
+      const mesesParciales = meses.filter(m => m.proporcion < 0.999);
+      if (mesesParciales.length && costos.gastosGrupales){
+        const usarMesCompleto = await mostrarModalGastosGrupales(mesesParciales);
+        if (usarMesCompleto){
+          meses = meses.map(m => ({ ...m, proporcion: 1 }));
+        }
+      }
       const desgloseGasto = calcularGastosGrupales(costos.gastosGrupales, op.dueño, op.cuentas, meses);
       if (desgloseGasto != null){
         const mesesTexto = meses.map(m => {
