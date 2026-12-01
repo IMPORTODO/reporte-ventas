@@ -653,6 +653,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // (ver aplicarFlexDirecto y construirDevoluciones) — no se muestra en la hoja Ventas final.
     const idxDomicilio = indiceDe('Domicilio');
     const idxCP = indiceDe('Código postal');
+    // Forma de entrega de la venta (la 1ra columna con ese nombre; hay una 2da "Forma de entrega" más
+    // abajo, de la devolución). Opcional: se usa para distinguir Flex de Correo (ver costoLogisticoVentaExcluida).
+    const idxFormaEntrega = indiceDe('Forma de entrega');
     // "Estado" es ambiguo: existe como estado de LA VENTA (columna temprana, ya usada arriba)
     // y como provincia dentro del bloque de dirección — se busca la de provincia recién
     // después de "Domicilio", para no repetir por error la del estado de la venta.
@@ -683,6 +686,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         "_calleNormalizada": idxDomicilio !== -1 ? normalizarDireccion(calleDeDomicilio(fila[idxDomicilio])) : null,
         "_codigoPostal": (cpParseado != null && !isNaN(cpParseado)) ? String(cpParseado) : null,
         "_domicilio": idxDomicilio !== -1 ? fila[idxDomicilio] : null,
+        "_formaEntrega": idxFormaEntrega !== -1 && !esVacio(fila[idxFormaEntrega]) ? String(fila[idxFormaEntrega]) : null,
         "_ciudad": idxCiudad !== -1 ? fila[idxCiudad] : null,
         "_provincia": idxProvincia !== -1 ? fila[idxProvincia] : null,
         "Costo flex": null,
@@ -951,7 +955,44 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // (el comprador no lo retiró) — Meli pone Total (ARS) en $0 para esa venta, y sin esta
   // palabra la rentabilidad de ese producto se ve arrastrada a la baja por un ingreso que
   // en los hechos todavía no se perdió (el producto vuelve al vendedor).
-  const PALABRAS_EXCLUSION = ['cancelad', 'devoluc', 'devuelto', 'devolveremos'];
+  // "reembolso al comprador": cubre "Reclamo cerrado con reembolso al comprador" (le devolviste
+  // la plata al comprador — Meli deja Total (ARS) en $0, así que sin esto la venta contaba como
+  // una venta más con ingreso cero y hundía la rentabilidad del producto). Es a propósito una
+  // frase completa y no "reembolso" suelto: "Reclamo finalizado. Te dimos el dinero" (cobraste)
+  // o un reembolso parcial (la venta igual se concretó) NO deben excluirse.
+  const PALABRA_REEMBOLSO = 'reembolso al comprador';
+  const PALABRAS_EXCLUSION = ['cancelad', 'devoluc', 'devuelto', 'devolveremos', PALABRA_REEMBOLSO];
+  // Reembolso total al comprador: se asume que el producto NO vuelve (a diferencia de una
+  // cancelación o devolución, donde vuelve al stock) — es una pérdida real del costo.
+  function esReembolsoAlComprador(estado){
+    const n = normalizar(estado);
+    return !!n && n.includes(PALABRA_REEMBOLSO);
+  }
+
+  // Costo logístico (flex) de una venta excluida (cancelada / devuelta / reembolsada): si esa
+  // venta salió por FLEX, el envío ya se pagó aunque la venta no se haya concretado, así que es
+  // un costo real. "Salió por flex" = la Forma de entrega es Flex Y tiene "Descuentos y
+  // bonificaciones" cargado (la bonificación de Meli se acredita cuando el envío se hizo; un
+  // Flex cancelado antes de despachar no la tiene). Si el archivo no trae Forma de entrega, se
+  // usa solo lo de descuentos. Un envío por Correo no suma nada: su costo de envío ya queda
+  // anulado dentro del Total $0. Se toma el "Costo flex" ya calculado para la venta y, si no
+  // hay (p. ej. porque el cruce con Cobros la salteó por estar cancelada), el tarifario por
+  // código postal. Sin tarifa para ese CP devuelve null ("no hay costo logístico").
+  function costoLogisticoVentaExcluida(f, logisticaPorCP){
+    if (f['Descuentos y bonificaciones'] == null) return null;
+    if (f['_formaEntrega'] != null && !/flex/i.test(f['_formaEntrega'])) return null;
+    if (typeof f['Costo flex'] === 'number' && f['Costo flex'] < 0) return -f['Costo flex'];
+    const cp = f['_codigoPostal'];
+    if (logisticaPorCP && cp && logisticaPorCP[cp] !== undefined){
+      const c = ajustarCostoFlexPorFecha(logisticaPorCP[cp], parsearFechaVenta(f['Fecha de venta']));
+      return c > 0 ? c : null;
+    }
+    return null;
+  }
+  // Criterio de Excel (COUNTIFS/SUMIFS) equivalente a esVentaExcluidaDelProducto — se arma desde
+  // la misma lista para que el JS y las fórmulas de la planilla nunca se desincronicen.
+  const criterioNoExcluidaExcel = (rEstado) => PALABRAS_EXCLUSION.map(p => `${rEstado},"<>*${p}*"`).join(',');
+  const criterioCualquierExcluidaExcel = (rEstado) => '((' + PALABRAS_EXCLUSION.map(p => `ISNUMBER(SEARCH("${p}",${rEstado}))`).join('+') + ')>0)';
   const NOMBRE_HOJA_RESUMEN = 'Rentabilidad p-p';
 
   function esVentaExcluidaDelProducto(estado){
@@ -1640,7 +1681,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const rango = (campo) => `'${f.nombreHoja}'!$${colLetter(f.col[campo])}$2:$${colLetter(f.col[campo])}$${f.n + 1}`;
       const rProducto = rango('Producto'), rUnidades = rango('Unidades'),
             rIngresos = rango('Ingresos por productos (ARS)'), rTotal = rango('Total (ARS)'), rEstado = rango('Estado');
-      const noExcluida = `${rEstado},"<>*cancelad*",${rEstado},"<>*devoluc*",${rEstado},"<>*devuelto*",${rEstado},"<>*devolveremos*"`;
+      const noExcluida = criterioNoExcluidaExcel(rEstado);
       return { rProducto, rUnidades, rIngresos, rTotal, noExcluida };
     });
 
@@ -1955,13 +1996,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
             rCostoFlex = rango('Costo flex'), rDueño = rango('Dueño');
       // Opcional — no todos los archivos de ventas traen esta columna
       const rCostoCuotas = f.col['Costo por ofrecer cuotas'] ? rango('Costo por ofrecer cuotas') : null;
-      const noExcluida = `${rEstado},"<>*cancelad*",${rEstado},"<>*devoluc*",${rEstado},"<>*devuelto*",${rEstado},"<>*devolveremos*"`;
+      const noExcluida = criterioNoExcluidaExcel(rEstado);
       // Para "Facturación final": solo se excluyen las canceladas (factura anulada según
       // Meli). En mediación/devolución la factura sigue vigente hasta que se resuelva, así
       // que a diferencia de "noExcluida" (usado para rentabilidad), acá no se sacan.
       const noCancelada = `${rEstado},"<>*cancelad*"`;
-      const esCancelOSearch = (palabra) => `ISNUMBER(SEARCH("${palabra}",${rEstado}))`;
-      const cualquierExcluida = `((${esCancelOSearch('cancelad')}+${esCancelOSearch('devoluc')}+${esCancelOSearch('devuelto')}+${esCancelOSearch('devolveremos')})>0)`;
+      const cualquierExcluida = criterioCualquierExcluidaExcel(rEstado);
       const esMiProducto = `(COUNTIF('${NOMBRE_HOJA_RESUMEN}'!$A$${bloquePrincipal.primeraFilaDatos}:$A$${bloquePrincipal.ultimaFilaDatos},${rProducto})>0)`;
       return { rTotal, rIngresos, rCostoFlex, rDueño, rCostoCuotas, noExcluida, noCancelada, cualquierExcluida, esMiProducto };
     });
@@ -2165,7 +2205,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     return ws;
   }
 
-  function construirDevoluciones(wb, cuentas, ventasFlexPromedio, nombreHoja){
+  function construirDevoluciones(wb, cuentas, ventasFlexPromedio, nombreHoja, logisticaPorCP){
     const ws = wb.addWorksheet(nombreHoja || 'Devoluciones y cancelaciones');
     const multi = cuentas.length > 1;
 
@@ -2174,9 +2214,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     titulo.font = { name: FONT, size: 13, bold: true, color: { argb: COLOR_MARCA } };
     ws.getRow(1).height = 24;
 
-    const headersBase = ['# de venta', 'Fecha de venta', 'Estado', 'Motivo', 'Producto', 'Título de la publicación', 'Total (ARS)'];
+    const headersBase = ['# de venta', 'Fecha de venta', 'Estado', 'Motivo', 'Producto', 'Título de la publicación', 'Total (ARS)', 'Costo del producto (ARS)', 'Costo logístico (ARS)', 'Pérdida estimada (ARS)'];
     const headers = multi ? ['Cuenta', ...headersBase] : headersBase;
     const filaHeaderDevol = 3;
+    const nota = ws.getCell(2, 1);
+    nota.value = 'Pérdida estimada = costo del producto × unidades (solo si hubo reembolso al comprador: se asume que el producto no volvió) + costo logístico de flex, si lo hubo. Las canceladas y devoluciones no cuentan para promedios ni ganancias: solo suman su costo logístico, si existe.';
+    nota.font = { name: FONT, size: 9, italic: true, color: { argb: 'FF746B5C' } };
     headers.forEach((h, i) => {
       const cell = ws.getCell(filaHeaderDevol, i + 1);
       cell.value = h;
@@ -2194,9 +2237,21 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     afectadas.forEach(({ cuenta, fila: f }, i) => {
       const r = i + filaHeaderDevol + 1;
+      // Pérdida = (costo del producto × unidades, solo si hubo reembolso al comprador) + (costo
+      // logístico de flex, si lo hubo). En canceladas/devueltas solo cuenta lo logístico.
+      const esReembolso = esReembolsoAlComprador(f["Estado"]);
+      const costoProducto = (esReembolso && f["_costo"] != null) ? f["_costo"] : null;
+      const costoLogistico = costoLogisticoVentaExcluida(f, logisticaPorCP);
+      let perdida = null;
+      if (esReembolso && f["_costo"] == null){
+        perdida = 'Sin costo cargado';
+      } else if (costoProducto != null || costoLogistico != null){
+        perdida = (costoProducto != null ? costoProducto * (Number(f["Unidades"]) || 1) : 0) + (costoLogistico || 0);
+      }
       const valoresBase = [
         f["# de venta"], f["Fecha de venta"], f["Estado"], f["Motivo"] || '',
         f["Producto"] || '', f["Título de la publicación"], f["Total (ARS)"],
+        costoProducto, costoLogistico, perdida,
       ];
       const valores = multi ? [cuenta, ...valoresBase] : valoresBase;
       valores.forEach((v, ci) => {
@@ -2205,10 +2260,28 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         cell.font = BODY_FONT;
         cell.border = BORDER;
         if (headers[ci] === '# de venta') cell.numFmt = '@';
-        if (headers[ci] === 'Total (ARS)') cell.numFmt = FMT_MONEY;
+        if (['Total (ARS)', 'Costo del producto (ARS)', 'Costo logístico (ARS)', 'Pérdida estimada (ARS)'].includes(headers[ci])) cell.numFmt = FMT_MONEY;
+        if (headers[ci] === 'Pérdida estimada (ARS)' && typeof v === 'number') cell.font = { ...BODY_FONT, bold: true, color: { argb: 'FFB3261E' } };
         if (i % 2 === 1) cell.fill = BAND_FILL;
       });
     });
+
+    // Total de pérdida estimada (suma de la columna, con fórmula)
+    if (afectadas.length > 0){
+      const colPerdida = headers.indexOf('Pérdida estimada (ARS)') + 1;
+      const rTotal = filaHeaderDevol + afectadas.length + 1;
+      const letra = ws.getColumn(colPerdida).letter;
+      ws.mergeCells(rTotal, 1, rTotal, colPerdida - 1);
+      const etiqueta = ws.getCell(rTotal, 1);
+      etiqueta.value = 'Pérdida estimada total';
+      etiqueta.font = { name: FONT, size: 10, bold: true };
+      etiqueta.alignment = { horizontal: 'right', vertical: 'middle' };
+      const celdaTotal = ws.getCell(rTotal, colPerdida);
+      celdaTotal.value = { formula: `SUM(${letra}${filaHeaderDevol + 1}:${letra}${rTotal - 1})` };
+      celdaTotal.numFmt = FMT_MONEY;
+      celdaTotal.font = { name: FONT, size: 10, bold: true, color: { argb: 'FFB3261E' } };
+      celdaTotal.border = BORDER;
+    }
 
     if (afectadas.length === 0){
       const cell = ws.getCell(filaHeaderDevol + 1, 1);
@@ -2251,8 +2324,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       });
     }
 
-    const anchos = { 'Cuenta': 16, '# de venta': 18, 'Fecha de venta': 22, 'Estado': 30, 'Motivo': 50,
-      'Producto': 40, 'Título de la publicación': 46, 'Total (ARS)': 14 };
+    const anchos = { 'Cuenta': 16, '# de venta': 18, 'Fecha de venta': 22, 'Estado': 42, 'Motivo': 50,
+      'Producto': 40, 'Título de la publicación': 46, 'Total (ARS)': 14, 'Costo del producto (ARS)': 18, 'Costo logístico (ARS)': 18, 'Pérdida estimada (ARS)': 20 };
     headers.forEach((h, i) => { ws.getColumn(i + 1).width = anchos[h] || 16; });
     // La tabla de flex sin encontrar usa hasta 8 columnas (Domicilio, Ciudad, Provincia,
     // Código postal en las últimas 4) — se asegura un ancho legible aunque la de
@@ -2412,7 +2485,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   //           gastoGrupalInfo: { monto, mesesTexto } | null }
   async function construirReporte(input){
     const wb = new ExcelJS.Workbook();
-    const { persona, dueño, cuentas, unificado, gastoGrupalInfo, ventasFlexPromedioDirecto } = input;
+    const { persona, dueño, cuentas, unificado, gastoGrupalInfo, ventasFlexPromedioDirecto, logisticaPorCP } = input;
     const multi = cuentas.length > 1;
 
     const fuentes = cuentas.map(c => {
@@ -2452,7 +2525,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       ventasFlexPromedio = resultado.usaronPromedio;
     }
 
-    construirDevoluciones(wb, cuentas, ventasFlexPromedio, 'DEVOL-CANCEL Y FLEX S-ENCONTR');
+    construirDevoluciones(wb, cuentas, ventasFlexPromedio, 'DEVOL-CANCEL Y FLEX S-ENCONTR', logisticaPorCP);
 
     // Orden final de las pestañas (se crean en otro orden porque las fórmulas de Resumen/
     // Terceros/Análisis general necesitan que la hoja Ventas ya exista al momento de armarlas)
@@ -2988,7 +3061,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         gastoGrupalInfo = { ...desgloseGasto, mesesTexto };
       }
 
-      const buffer = await construirReporte({ persona: op.label, dueño: op.dueño, cuentas, unificado, existencias, gastoGrupalInfo, ventasFlexPromedioDirecto });
+      const buffer = await construirReporte({ persona: op.label, dueño: op.dueño, cuentas, unificado, existencias, gastoGrupalInfo, ventasFlexPromedioDirecto, logisticaPorCP: costos.logisticaPorCP });
 
       const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
       const rango = calcularRangoFechas(cuentas);
