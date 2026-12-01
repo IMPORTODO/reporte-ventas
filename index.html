@@ -194,6 +194,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   .modal-box input[type="number"]{ width: 100%; font-family: 'SF Mono', 'Cascadia Code', Consolas, 'Courier New', monospace; font-size: 15px;
     padding: 11px 12px; border: 1.5px solid var(--line); border-radius: 9px; background: var(--paper-soft); }
   .modal-box input[type="number"]:focus{ outline: none; border-color: var(--accent); background: #fff; }
+  .modal-box.modal-ancho{ max-width: 560px; max-height: calc(100vh - 40px); display:flex; flex-direction:column; }
+  .lista-propiedad{ overflow-y:auto; border:1px solid var(--line); border-radius: 10px; margin: 0; }
+  .fila-propiedad{ display:flex; align-items:center; gap:12px; padding:10px 12px; border-bottom:1px solid var(--line); }
+  .fila-propiedad:last-child{ border-bottom:none; }
+  .fila-propiedad .prop-info{ flex:1; min-width:0; }
+  .fila-propiedad .prop-nombre{ font-size:13.5px; font-weight:600; color:var(--ink); overflow-wrap:anywhere; }
+  .fila-propiedad .prop-sub{ font-size:12px; color:var(--ink-faint); margin-top:2px; }
+  .fila-propiedad select{ flex:0 0 auto; font-size:13px; padding:8px 10px; border:1.5px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); max-width:190px; }
   .modal-actions{ display:flex; gap: 10px; margin-top: 18px; }
   .modal-actions button{ flex:1; padding: 11px 14px; border-radius: 9px; font-size: 13.5px; font-weight: 700; cursor:pointer; border: none; }
   .modal-actions .btn-omitir{ background: transparent; border: 1.5px solid var(--line); color: var(--ink-soft); }
@@ -388,6 +396,18 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     <div class="modal-actions">
       <button type="button" class="btn-omitir" id="btn-flex-omitir">Continuar sin descontar</button>
       <button type="button" class="btn-continuar" id="btn-flex-continuar">Aplicar y continuar</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop step-hidden" id="modal-propiedad">
+  <div class="modal-box modal-ancho">
+    <h3>¿Todos los productos son tuyos?</h3>
+    <p class="hint">Estos productos figuran como de otra persona en TITULARES. Dejalos como <b>De otro</b> si se lo tenés que pagar, o cambialos a <b>Mío / ya saldado</b> si te lo prestaron y ya lo resolviste por otro lado.</p>
+    <div class="lista-propiedad" id="lista-propiedad"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn-omitir" id="btn-propiedad-todos-mios">Todos son míos</button>
+      <button type="button" class="btn-continuar" id="btn-propiedad-continuar">Continuar</button>
     </div>
   </div>
 </div>
@@ -703,47 +723,6 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     return mapping;
   }
 
-  // Opcional: hoja "EXCEPCIONES" — Fecha Desde, Fecha Hasta, Vendedor, Artículo. Un vendedor
-  // que pidió prestado un PRODUCTO (no una publicación puntual: aplica a todas sus
-  // publicaciones) durante un rango de fechas — sus ventas en ese lapso se tratan como
-  // propias de él (o su cuenta secundaria), aunque el titular real en TITULARES sea otra
-  // persona. Un mismo producto puede tener varias excepciones en distintos períodos (ej:
-  // prestado a ANA en agosto, a SURAK en septiembre). Sin fecha Desde/Hasta cargada en una
-  // fila puntual, esa excepción aplica siempre. Si la hoja no existe, no hay excepciones.
-  const ALIAS_EXC_DESDE = ['fecha desde', 'desde'];
-  const ALIAS_EXC_HASTA = ['fecha hasta', 'hasta'];
-  const ALIAS_EXC_VENDEDOR = ['vendedor'];
-  const ALIAS_EXC_ARTICULO = ['articulo', 'artículo', 'producto original', 'producto'];
-
-  function excepcionesDesdeFilas(filas){
-    if (!filas || filas.length === 0) return null;
-    const encabezado = filas[0].map(c => String(c).trim());
-    const idxDesde = encontrarColumna(encabezado, ALIAS_EXC_DESDE);
-    const idxHasta = encontrarColumna(encabezado, ALIAS_EXC_HASTA);
-    const idxVendedor = encontrarColumna(encabezado, ALIAS_EXC_VENDEDOR);
-    const idxArticulo = encontrarColumna(encabezado, ALIAS_EXC_ARTICULO);
-    if (idxVendedor === -1 || idxArticulo === -1) return null;
-
-    const excepciones = {}; // producto (normalizado) -> [{desdeMs, hastaMs, vendedor}, ...]
-    for (let i = 1; i < filas.length; i++){
-      const fila = filas[i];
-      const articulo = fila[idxArticulo];
-      const vendedor = fila[idxVendedor];
-      if (esVacio(articulo) || esVacio(vendedor)) continue;
-      const clave = normalizar(articulo);
-      const hastaMs = idxHasta !== -1 ? parsearFechaGviz(fila[idxHasta]) : null;
-      const regla = {
-        desdeMs: idxDesde !== -1 ? parsearFechaGviz(fila[idxDesde]) : null,
-        // "Hasta" es inclusivo de todo ese día — se le suma el resto del día (23:59:59)
-        hastaMs: hastaMs != null ? hastaMs + 24 * 60 * 60 * 1000 - 1 : null,
-        vendedor: String(vendedor).trim().toUpperCase(),
-      };
-      if (!excepciones[clave]) excepciones[clave] = [];
-      excepciones[clave].push(regla);
-    }
-    return Object.keys(excepciones).length ? excepciones : null;
-  }
-
   function titularesDesdeFilas(filasTit){
     if (filasTit.length === 0) throw new Error('la hoja TITULARES está vacía');
     const encTit = filasTit[0].map(String);
@@ -929,15 +908,6 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const tableTit = await fetchHojaJSON(sheetId, 'TITULARES');
     const { titulares, vendedores } = titularesDesdeFilas(tablaAAOA(tableTit));
 
-    // Excepciones de titularidad (hoja EXCEPCIONES): opcional — un producto de otro
-    // vendedor que, durante un período puntual, se vende como propio (préstamo de
-    // mercadería). Si no está, funciona igual que siempre (sin excepciones).
-    let excepciones = null;
-    try {
-      const tableExc = await fetchHojaJSON(sheetId, 'EXCEPCIONES');
-      excepciones = excepcionesDesdeFilas(tablaAAOA(tableExc));
-    } catch (e) { /* sin esta hoja, se sigue sin excepciones */ }
-
     // Historial de costos por fecha (hoja PEDIDOS): opcional — si no está, cada producto
     // sigue usando el costo único y actual de TITULARES, como siempre.
     let pedidos = null;
@@ -974,7 +944,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       } catch (e) { /* esta hoja de zona no está o no es accesible — se sigue con las demás */ }
     }
 
-    return { mapping, excepciones, titulares, vendedores, pedidos, gastosGrupales, logisticaPorCP };
+    return { mapping, titulares, vendedores, pedidos, gastosGrupales, logisticaPorCP };
   }
 
   // "devolveremos": cubre el caso de "no pudimos entregar el producto, te lo devolveremos"
@@ -1027,8 +997,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   // Google devuelve las celdas de tipo fecha como "Date(AAAA,MM,DD)" (mes 0-indexado) —
-  // se usa para las fechas Desde/Hasta del Suplente en MAPPING, y para la fecha de cada
-  // pedido en PEDIDOS. Si llega como número (serial de fecha de Excel) o como texto
+  // se usa para la fecha de cada pedido en PEDIDOS. Si llega como número (serial de fecha de Excel) o como texto
   // DD/MM/AAAA, también se soporta.
   function parsearFechaGviz(v){
     if (esVacio(v)) return null;
@@ -1450,7 +1419,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   function combinarVentasYCostos(filas, desglosePresentes, costos, personaSeleccionada){
-    const { mapping, excepciones, titulares, vendedores, pedidos } = costos;
+    const { mapping, titulares, vendedores, pedidos } = costos;
+    // Productos que el usuario marcó al generar el reporte como "míos / ya saldados" (aunque
+    // en TITULARES figuren de otra persona) — se tratan como propios, sin deuda con el titular.
+    const productosPropios = costos.productosPropios || new Set();
     const sinMapeo = new Set();
     const sinCosto = new Set();
 
@@ -1472,27 +1444,6 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
       f["_costo"] = costo;
       if (f["_costo"] === null) sinCosto.add(producto);
-
-      // Excepción de titularidad: aplica a nivel PRODUCTO (todas sus publicaciones), no a
-      // una publicación puntual — préstamo momentáneo entre vendedores. Un mismo producto
-      // puede tener varias excepciones en distintos períodos (ej: prestado a ANA en agosto,
-      // a SURAK en septiembre) — se busca cuál de todas cae dentro de la fecha de ESTA
-      // venta puntual. Sin fecha Desde/Hasta cargada en una regla, esa aplica siempre.
-      f["_suplente"] = null;
-      const reglas = excepciones && excepciones[normalizar(producto)];
-      if (reglas){
-        const fechaVentaMs = parsearFechaVenta(f["Fecha de venta"]);
-        const aplicables = reglas.filter(regla => {
-          const dentroDesde = regla.desdeMs == null || (fechaVentaMs != null && fechaVentaMs >= regla.desdeMs);
-          const dentroHasta = regla.hastaMs == null || (fechaVentaMs != null && fechaVentaMs <= regla.hastaMs);
-          return dentroDesde && dentroHasta;
-        });
-        // Si hay varias excepciones superpuestas para esta fecha, la que coincide con quien
-        // está generando el reporte tiene prioridad — así esa persona ve la venta como
-        // propia sin depender del orden en que estén cargadas las filas en la hoja.
-        const reglaAplicable = aplicables.find(regla => regla.vendedor === personaSeleccionada) || aplicables[0];
-        if (reglaAplicable) f["_suplente"] = reglaAplicable.vendedor;
-      }
     }
 
     const sinVendedor = new Set();
@@ -1501,10 +1452,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (!f["Producto"]) continue;
       if (esVentaExcluidaDelProducto(f["Estado"])) continue;
       const vendedorCargado = vendedores[normalizar(f["Producto"])];
-      if (!f["_suplente"] && !vendedorCargado) sinVendedor.add(f["Producto"]);
-      // El suplente de esta publicación puntual manda por sobre el titular general del
-      // producto; si no hay ninguno de los dos, se asume que es del que genera el reporte.
-      const dueño = f["_suplente"] || vendedorCargado || personaSeleccionada;
+      if (!vendedorCargado) sinVendedor.add(f["Producto"]);
+      // Si el usuario lo marcó como propio/saldado al generar, es de quien genera el reporte;
+      // si no, manda el titular de TITULARES; sin titular cargado, se asume propio.
+      const dueño = productosPropios.has(normalizar(f["Producto"])) ? personaSeleccionada : (vendedorCargado || personaSeleccionada);
       f["_duenoEfectivo"] = dueño;
       const clave = f["Producto"] + '⟩' + dueño;
       if (!grupos[clave]) grupos[clave] = { producto: f["Producto"], dueño, ventas: [] };
@@ -1641,7 +1592,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         } else if (h === 'Producto'){
           cell.value = f['Producto'] || '';
         } else if (h === 'Dueño'){
-          // Vendedor real de ESTA venta puntual (respeta el préstamo por Suplente) — se usa
+          // Vendedor real de ESTA venta puntual (ya con lo que elegiste en "¿Todos los productos son tuyos?") — se usa
           // para separar facturación propia/ajena directo, sin pasar por Venta promedio.
           // null (no '') para que la celda quede genuinamente en blanco — un string vacío
           // sigue contando como "no vacío" para el criterio "<>" de SUMIFS, y una venta sin
@@ -2028,7 +1979,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const cantidadVentasCuotasF = suma(porFuente.map(pf => pf.rCostoCuotas ? `COUNTIF(${pf.rCostoCuotas},"<0")` : '0'));
     const importeExtraCuotasF = '-' + suma(porFuente.map(pf => pf.rCostoCuotas ? `SUM(${pf.rCostoCuotas})` : '0'));
     // Desglose de FACTURACIÓN (bruta) propio/ajeno — filtra directo por la columna "Dueño"
-    // de cada venta (respeta el préstamo por Suplente) sobre "Ingresos por productos"
+    // de cada venta (ya con lo que elegiste en "¿Todos los productos son tuyos?") sobre "Ingresos por productos"
     // ORIGINAL, sin pasar por Venta promedio — así el descuento de cuotas (que si se activa
     // solo ajusta Venta promedio, para no inflar la rentabilidad analítica) nunca afecta
     // este número, que tiene que reflejar la facturación real/fiscal.
@@ -2699,6 +2650,62 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     });
   }
 
+  // Modal de propiedad: lista los productos del reporte que en TITULARES figuran de OTRA
+  // persona (no de quien genera el reporte) y deja elegir, producto por producto, si siguen
+  // siendo de otro (se le paga) o si son propios / ya saldados (prestados, pagados por fuera).
+  // Devuelve un Set con los productos (normalizados) marcados como propios.
+  function mostrarModalPropiedad(candidatos){
+    return new Promise((resolve) => {
+      const modal = document.getElementById('modal-propiedad');
+      const lista = document.getElementById('lista-propiedad');
+      const btnContinuar = document.getElementById('btn-propiedad-continuar');
+      const btnTodosMios = document.getElementById('btn-propiedad-todos-mios');
+      lista.innerHTML = '';
+      const selects = [];
+      for (const c of candidatos){
+        const fila = document.createElement('div');
+        fila.className = 'fila-propiedad';
+        const info = document.createElement('div');
+        info.className = 'prop-info';
+        const nombre = document.createElement('div');
+        nombre.className = 'prop-nombre';
+        nombre.textContent = c.producto;
+        const sub = document.createElement('div');
+        sub.className = 'prop-sub';
+        sub.textContent = `${c.ventas} venta${c.ventas === 1 ? '' : 's'} · ${c.unidades} u.`;
+        info.appendChild(nombre); info.appendChild(sub);
+        const sel = document.createElement('select');
+        const optOtro = document.createElement('option');
+        optOtro.value = 'otro'; optOtro.textContent = `De otro (${c.dueño})`;
+        const optMio = document.createElement('option');
+        optMio.value = 'mio'; optMio.textContent = 'Mío / ya saldado';
+        sel.appendChild(optOtro); sel.appendChild(optMio);
+        fila.appendChild(info); fila.appendChild(sel);
+        lista.appendChild(fila);
+        selects.push({ clave: c.clave, sel });
+      }
+      modal.classList.remove('step-hidden');
+
+      function limpiar(){
+        modal.classList.add('step-hidden');
+        btnContinuar.removeEventListener('click', onContinuar);
+        btnTodosMios.removeEventListener('click', onTodosMios);
+      }
+      function onContinuar(){
+        const propios = new Set(selects.filter(x => x.sel.value === 'mio').map(x => x.clave));
+        limpiar();
+        resolve(propios);
+      }
+      function onTodosMios(){
+        const propios = new Set(selects.map(x => x.clave));
+        limpiar();
+        resolve(propios);
+      }
+      btnContinuar.addEventListener('click', onContinuar);
+      btnTodosMios.addEventListener('click', onTodosMios);
+    });
+  }
+
   // Modal de gastos grupales: se muestra solo cuando el período de ventas del reporte no
   // cubre el/los mes/es completo/s (quedó algo prorrateado por días). Devuelve true si el
   // usuario elige tomar el gasto grupal íntegro del mes (p. ej. porque dejó de vender antes
@@ -2828,6 +2835,25 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         leidosPorCuenta.push(leerVentas(buf));
       }
 
+      // ¿Todos los productos son tuyos? Si en el reporte hay productos que TITULARES asigna a
+      // otra persona, se pregunta cuáles siguen siendo de otro y cuáles son propios / ya
+      // saldados (prestados, pagados por fuera). Sin productos de otros, no se pregunta nada.
+      const candidatosPropiedad = {};
+      for (const leido of leidosPorCuenta){
+        for (const f of leido.filas){
+          const producto = costos.mapping[normalizar(f['Título de la publicación'])];
+          if (!producto || esVentaExcluidaDelProducto(f['Estado'])) continue;
+          const titular = costos.vendedores[normalizar(producto)];
+          if (!titular || titular === op.dueño) continue;
+          const clave = normalizar(producto);
+          if (!candidatosPropiedad[clave]) candidatosPropiedad[clave] = { clave, producto, dueño: titular, ventas: 0, unidades: 0 };
+          candidatosPropiedad[clave].ventas += 1;
+          candidatosPropiedad[clave].unidades += (Number(f['Unidades']) || 0);
+        }
+      }
+      const listaCandidatos = Object.values(candidatosPropiedad).sort((a, b) => a.producto.localeCompare(b.producto, 'es'));
+      costos.productosPropios = listaCandidatos.length ? await mostrarModalPropiedad(listaCandidatos) : new Set();
+
       for (let i = 0; i < op.cuentas.length; i++){
         const nombreCuenta = op.cuentas[i];
         const leido = leidosPorCuenta[i];
@@ -2874,7 +2900,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         for (const c of cuentas){
           for (const f of c.filas){
             if (!f.Producto) continue;
-            const dueñoProducto = costos.vendedores[normalizar(f.Producto)] || op.dueño;
+            const dueñoProducto = f['_duenoEfectivo'] || costos.vendedores[normalizar(f.Producto)] || op.dueño;
             mapaVentasPorId[f['# de venta']] = { producto: f.Producto, dueño: dueñoProducto, estado: f['Estado'], codigoPostal: f['_codigoPostal'], domicilio: f['_domicilio'], ciudad: f['_ciudad'], provincia: f['_provincia'], fechaMs: parsearFechaVenta(f['Fecha de venta']) };
             todasLasVentas.push({ idVenta: f['# de venta'], fechaMs: parsearFechaVenta(f['Fecha de venta']), estado: f['Estado'], producto: f.Producto, dueño: dueñoProducto, codigoPostal: f['_codigoPostal'], domicilio: f['_domicilio'], ciudad: f['_ciudad'], provincia: f['_provincia'] });
             if (!esVacio(f.SKU)){
