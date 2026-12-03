@@ -461,12 +461,15 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   const ALIAS_PRECIO_TITULARES = ['costo pesos total', 'precio paraguai  + sergio py', 'precio paraguai + sergio py'];
   const ALIAS_VENDEDOR_TITULARES = ['vendedor', 'vendedores', 'dueño', 'dueno', 'titular'];
   // Cada persona principal puede tener una segunda cuenta (mismo dueño en TITULARES,
-  // solo cambia con qué cuenta de Meli se vendió). AGUS no tiene segunda cuenta.
+  // solo cambia con qué cuenta de Meli se vendió). AGUS y A VIAJAR no tienen segunda cuenta.
   // Cuentas de cada dueño, en orden — de acá se generan TODAS las combinaciones posibles
   // (individuales, pares, y el combo completo) para el desplegable de personas, y también
   // se usa para saber qué columna (c1/c2/c3) de "Gastos grupales" corresponde a cada una.
   const CUENTAS_POR_DUENO = {
-    SERGIO: ['SERGIO', 'FERLAN', 'A VIAJAR'],
+    SERGIO: ['SERGIO', 'FERLAN'],
+    // A VIAJAR es una persona independiente (con su propio "Vendedor" en TITULARES y su propia
+    // fila en GASTOS GRUPALES), ya no una tercera cuenta de Sergio.
+    'A VIAJAR': ['A VIAJAR'],
     ANA: ['ANA', 'EULOGIA'],
     SURAK: ['SURAK', 'ADRICRIVE', 'ARMINDA'],
     AGUS: ['AGUS'],
@@ -742,7 +745,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (esVacio(producto)) continue;
       titulares[normalizar(producto)] = parseFloat(fila[idxPrecio]);
       if (idxVendedor !== -1 && !esVacio(fila[idxVendedor])){
-        vendedores[normalizar(producto)] = String(fila[idxVendedor]).trim().toUpperCase();
+        vendedores[normalizar(producto)] = String(fila[idxVendedor]).trim().replace(/\s+/g, ' ').toUpperCase();
       }
     }
     return { titulares, vendedores };
@@ -961,12 +964,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // frase completa y no "reembolso" suelto: "Reclamo finalizado. Te dimos el dinero" (cobraste)
   // o un reembolso parcial (la venta igual se concretó) NO deben excluirse.
   const PALABRA_REEMBOLSO = 'reembolso al comprador';
-  const PALABRAS_EXCLUSION = ['cancelad', 'devoluc', 'devuelto', 'devolveremos', PALABRA_REEMBOLSO];
+  // "cancelaste": "Cancelaste la venta" (la canceló el vendedor, p. ej. por falta de stock) —
+  // "cancelaste" no contiene "cancelad", y esa venta queda con Total $0 igual que las demás.
+  const PALABRAS_CANCELADA = ['cancelad', 'cancelaste'];
+  const PALABRAS_EXCLUSION = [...PALABRAS_CANCELADA, 'devoluc', 'devuelto', 'devolveremos', PALABRA_REEMBOLSO];
   // Reembolso total al comprador: se asume que el producto NO vuelve (a diferencia de una
   // cancelación o devolución, donde vuelve al stock) — es una pérdida real del costo.
+  // OJO: "Devolución finalizada con reembolso al comprador" también contiene la frase, pero ahí el
+  // comprador devolvió el producto (vuelve al stock): es una devolución, NO una pérdida del producto.
   function esReembolsoAlComprador(estado){
     const n = normalizar(estado);
-    return !!n && n.includes(PALABRA_REEMBOLSO);
+    return !!n && n.includes(PALABRA_REEMBOLSO) && !n.includes('devoluc');
   }
 
   // Costo logístico (flex) de una venta excluida (cancelada / devuelta / reembolsada): si esa
@@ -2000,7 +2008,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       // Para "Facturación final": solo se excluyen las canceladas (factura anulada según
       // Meli). En mediación/devolución la factura sigue vigente hasta que se resuelva, así
       // que a diferencia de "noExcluida" (usado para rentabilidad), acá no se sacan.
-      const noCancelada = `${rEstado},"<>*cancelad*"`;
+      const noCancelada = PALABRAS_CANCELADA.map(p => `${rEstado},"<>*${p}*"`).join(',');
       const cualquierExcluida = criterioCualquierExcluidaExcel(rEstado);
       const esMiProducto = `(COUNTIF('${NOMBRE_HOJA_RESUMEN}'!$A$${bloquePrincipal.primeraFilaDatos}:$A$${bloquePrincipal.ultimaFilaDatos},${rProducto})>0)`;
       return { rTotal, rIngresos, rCostoFlex, rDueño, rCostoCuotas, noExcluida, noCancelada, cualquierExcluida, esMiProducto };
