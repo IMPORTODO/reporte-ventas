@@ -2073,7 +2073,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     });
   }
 
-  function construirAnalitica(wb, fuentes, terceros, bloquePrincipal, persona, gastoGrupalInfo, dueño, nombresCuentas){
+  function construirAnalitica(wb, fuentes, terceros, bloquePrincipal, persona, gastoGrupalInfo, dueño, nombresCuentas, perdidaReembolso){
     const ws = wb.addWorksheet('Análisis general');
     ws.getColumn(1).width = 46;
     ws.getColumn(2).width = 20;
@@ -2231,6 +2231,16 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const filaGananciaTotal = filaPrincipal('Ganancia total (incluye plata de terceros)',
       { formula: `SUMPRODUCT((${rResumenF}<>"")*(${rResumenE}-${rResumenF})*${rResumenC})+(${terceroTotalF})` }, FMT_MONEY);
     const filaImpactoDevol = filaPrincipal('Impacto devoluciones/cancelaciones', { formula: impactoDevolF }, FMT_MONEY);
+    // Reembolso total al comprador: el producto no vuelve, se pierde su costo. Es solo el costo del
+    // producto — el flex de esas ventas ya está en la línea de arriba (no se descuenta dos veces).
+    const perdidaReembolsoMonto = perdidaReembolso ? perdidaReembolso.monto : 0;
+    const etiquetaPerdida = perdidaReembolso && perdidaReembolso.cantidad
+      ? `Pérdida por reembolso al comprador (${perdidaReembolso.cantidad} ${perdidaReembolso.cantidad === 1 ? 'venta' : 'ventas'}, costo del producto)`
+      : 'Pérdida por reembolso al comprador (costo del producto)';
+    const filaPerdidaReembolso = filaPrincipal(etiquetaPerdida, -perdidaReembolsoMonto, FMT_MONEY);
+    if (perdidaReembolso && perdidaReembolso.sinCosto > 0){
+      filaSub(`· ${perdidaReembolso.sinCosto} venta(s) con reembolso sin costo cargado: no se pudo calcular su pérdida`, '', 'FFB3261E');
+    }
     fila += 1;
 
     // ---- Sección terceros: se resta acá, antes de llegar a la ganancia final ----
@@ -2295,7 +2305,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const filaFinal = fila;
     ws.mergeCells(filaFinal, 1, filaFinal, 2);
     const cellFinal = ws.getCell(filaFinal, 1);
-    cellFinal.value = { formula: `"GANANCIA NETA FINAL:  " & TEXT(B${filaGananciaTotal}+B${filaImpactoDevol}+B${filaTotalNoEsTuyo}+(${gastosTotalF}),"$#,##0")` };
+    cellFinal.value = { formula: `"GANANCIA NETA FINAL:  " & TEXT(B${filaGananciaTotal}+B${filaImpactoDevol}+B${filaPerdidaReembolso}+B${filaTotalNoEsTuyo}+(${gastosTotalF}),"$#,##0")` };
     cellFinal.font = { name: FONT, size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
     cellFinal.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F5132' } };
     cellFinal.alignment = { vertical: 'middle', horizontal: 'center' };
@@ -2616,7 +2626,22 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const resumenTercerosFinal = multi ? unificado.resumenTerceros : cuentas[0].resumenTerceros;
     const terceros = construirTerceros(wb, resumenTercerosFinal, fuentes, persona);
 
-    const wsAnalitica = construirAnalitica(wb, fuentes, terceros, bloquePrincipal, persona, gastoGrupalInfo, dueño, cuentas.map(c => c.nombre));
+    // Pérdida por reembolso al comprador: SOLO el costo del producto × unidades (el costo logístico
+    // de flex ya está dentro de "Impacto devoluciones", porque va dentro del Total de esas ventas).
+    // Se cuentan los productos tuyos (los del resumen principal), mismo criterio que "Impacto devoluciones".
+    const productosMios = new Set(bloques.find(b => b.esPrincipal).resumen.map(r => normalizar(r.producto)));
+    const perdidaReembolso = { monto: 0, cantidad: 0, sinCosto: 0 };
+    for (const c of cuentas){
+      for (const f of c.filas){
+        if (!esReembolsoAlComprador(f['Estado'])) continue;
+        if (!f['Producto'] || !productosMios.has(normalizar(f['Producto']))) continue;
+        if (f['_costo'] == null){ perdidaReembolso.sinCosto += 1; continue; }
+        perdidaReembolso.monto += f['_costo'] * (Number(f['Unidades']) || 1);
+        perdidaReembolso.cantidad += 1;
+      }
+    }
+
+    const wsAnalitica = construirAnalitica(wb, fuentes, terceros, bloquePrincipal, persona, gastoGrupalInfo, dueño, cuentas.map(c => c.nombre), perdidaReembolso);
 
     let ventasFlexPromedio = ventasFlexPromedioDirecto || null;
     if (input.existencias){
@@ -3005,7 +3030,16 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const leidosPorCuenta = [];
       for (let i = 0; i < op.cuentas.length; i++){
         const buf = await leerComoArrayBuffer(archivosPorCuenta[i]);
-        leidosPorCuenta.push(leerVentas(buf));
+        const leidoCuenta = leerVentas(buf);
+        // Sin la columna "Forma de entrega" no se puede distinguir Flex de Correo: las ventas por
+        // Correo con bonificación de promo se tomarían por Flex y se les restaría un costo flex que
+        // no existe. Se frena y se avisa en vez de calcular mal sin decir nada.
+        const hayBonif = leidoCuenta.filas.some(f => f['Descuentos y bonificaciones'] != null);
+        const hayForma = leidoCuenta.filas.some(f => f['_formaEntrega'] != null);
+        if (hayBonif && !hayForma){
+          throw new Error(`El reporte de la cuenta ${op.cuentas[i]} no trae la columna "Forma de entrega" (o Mercado Libre le cambió el nombre). Sin esa columna no se puede distinguir Flex de Correo y el costo flex saldría mal. Descargá el reporte de ventas de nuevo, o avisame para adaptar el programa.`);
+        }
+        leidosPorCuenta.push(leidoCuenta);
       }
 
       // ¿Todos los productos son tuyos? Si en el reporte hay productos que TITULARES asigna a
