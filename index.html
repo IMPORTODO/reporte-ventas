@@ -824,21 +824,88 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   const ALIAS_FECHA_PEDIDO = ['fecha'];
   const ALIAS_PRODUCTO_PEDIDO = ['producto'];
   const ALIAS_COSTO_PEDIDO = ['costo'];
+  const ALIAS_PRECIO_USD_PEDIDO = ['precio py $', 'precio py', 'precio usd', 'precio usd $', 'usd'];
 
-  function pedidosDesdeFilas(filasPedidos){
+  // Hoja DOLAR (opcional): el dólar (USDT) al que se pagó cada pedido, por fecha. Con esto, el costo
+  // en pesos de cada pedido deja de depender del dólar de HOY (que reescribe el costo de pedidos ya
+  // pagados cada vez que se mueve el dólar) y pasa a ser lo que realmente costó el día de la compra.
+  // En la hoja PEDIDOS la tabla de dólar vive en las columnas "Fecha consulta" y "Cotizacion DOLAR" (al lado
+  // de los pedidos, con filas independientes); en una hoja DOLAR suelta alcanza con "Fecha" + el valor.
+  const ALIAS_FECHA_DOLAR_EN_PEDIDOS = ['fecha consulta'];
+  const ALIAS_FECHA_DOLAR = ['fecha', 'fecha consulta'];
+  const ALIAS_VALOR_DOLAR = ['dolar', 'dólar', 'usdt', 'valor dolar', 'valor dólar', 'precio dolar', 'precio dólar',
+    'cotizacion', 'cotización', 'dolar usdt', 'dólar usdt', 'dolar pedido', 'dólar pedido',
+    'cotizacion dolar', 'cotización dolar', 'cotizacion dólar', 'cotización dólar'];
+
+  // Número tolerante al formato local: 1758.3, "1758,3" o "1.758,3" → 1758.3. NaN si no es un número.
+  function numeroFlexible(v){
+    if (typeof v === 'number') return v;
+    if (v === undefined || v === null) return NaN;
+    let t = String(v).replace(/[\s$]/g, '');
+    if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
+    return t === '' ? NaN : Number(t);
+  }
+  const NOMBRES_HOJA_DOLAR = ['DOLAR', 'DÓLAR', 'DOLARES', 'DÓLARES', 'USDT', 'DOLAR PEDIDOS'];
+  // Mismo recargo que ya usa la hoja de costos (Precio PY × 1,10 × dólar) — traslado/gastos de importación.
+  const RECARGO_COSTO_PEDIDO = 1.1;
+
+  // Devuelve [{fechaMs, dolar}] ordenado por fecha, o null si la hoja no trae las dos columnas o está vacía.
+  function dolarPorFechaDesdeFilas(filas, aliasFecha){
+    if (!filas || filas.length === 0) return null;
+    const enc = filas[0].map(String);
+    const idxFecha = encontrarColumna(enc, aliasFecha || ALIAS_FECHA_DOLAR);
+    const idxDolar = encontrarColumna(enc, ALIAS_VALOR_DOLAR);
+    if (idxFecha === -1 || idxDolar === -1) return null;
+    const lista = [];
+    for (let i = 1; i < filas.length; i++){
+      const fechaMs = parsearFechaGviz(filas[i][idxFecha]);
+      const dolar = numeroFlexible(filas[i][idxDolar]);
+      if (fechaMs == null || isNaN(dolar) || dolar <= 0) continue;
+      lista.push({ fechaMs, dolar });
+    }
+    lista.sort((a, b) => a.fechaMs - b.fechaMs);
+    return lista.length ? lista : null;
+  }
+
+  // Dólar de un pedido: el cargado para esa fecha o, si esa fecha puntual no está, el último cargado
+  // ANTERIOR (el dólar al que se compró no puede ser uno posterior al pedido). null si no hay ninguno.
+  function dolarDeFecha(listaDolar, fechaMs){
+    if (!listaDolar || fechaMs == null) return null;
+    // Holgura de 12 h: las fechas pueden llegar como medianoche local (Google) o UTC (Excel), y no
+    // debe importar la zona horaria para decidir si dos fechas son el mismo día. Los días distan 24 h.
+    const HOLGURA_MS = 12 * 3600 * 1000;
+    let mejor = null;
+    for (const d of listaDolar){
+      if (d.fechaMs <= fechaMs + HOLGURA_MS) mejor = d; else break;
+    }
+    return mejor ? mejor.dolar : null;
+  }
+
+  function pedidosDesdeFilas(filasPedidos, listaDolar){
     if (!filasPedidos || filasPedidos.length === 0) return null;
     const encabezado = filasPedidos[0].map(String);
     const idxFecha = encontrarColumna(encabezado, ALIAS_FECHA_PEDIDO);
     const idxProducto = encontrarColumna(encabezado, ALIAS_PRODUCTO_PEDIDO);
     const idxCosto = encontrarColumna(encabezado, ALIAS_COSTO_PEDIDO);
-    if (idxFecha === -1 || idxProducto === -1 || idxCosto === -1) return null;
+    const idxPrecioUsd = encontrarColumna(encabezado, ALIAS_PRECIO_USD_PEDIDO);
+    if (idxFecha === -1 || idxProducto === -1) return null;
+    // Sin columna Costo solo sirve si hay con qué calcularlo (precio en USD + tabla de dólar)
+    if (idxCosto === -1 && !(idxPrecioUsd !== -1 && listaDolar)) return null;
 
     const historial = {}; // producto (normalizado) -> [{fechaMs, costo}, ...]
     for (let i = 1; i < filasPedidos.length; i++){
       const fila = filasPedidos[i];
       const producto = fila[idxProducto];
-      const costo = parseFloat(fila[idxCosto]);
       const fechaMs = parsearFechaGviz(fila[idxFecha]);
+      // Costo del pedido: Precio PY (USD) × 1,10 × dólar de ESA fecha (hoja DOLAR). Si no hay tabla de
+      // dólar, o no hay dólar para esa fecha ni uno anterior, se usa la columna Costo de PEDIDOS como antes.
+      let costo = NaN;
+      if (listaDolar && idxPrecioUsd !== -1){
+        const usd = numeroFlexible(fila[idxPrecioUsd]);
+        const dolar = dolarDeFecha(listaDolar, fechaMs);
+        if (!isNaN(usd) && usd > 0 && dolar != null) costo = usd * RECARGO_COSTO_PEDIDO * dolar;
+      }
+      if (isNaN(costo) && idxCosto !== -1) costo = parseFloat(fila[idxCosto]);
       if (esVacio(producto) || isNaN(costo) || fechaMs == null) continue;
       const clave = normalizar(producto);
       if (!historial[clave]) historial[clave] = [];
@@ -917,11 +984,24 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     // Historial de costos por fecha (hoja PEDIDOS): opcional — si no está, cada producto
     // sigue usando el costo único y actual de TITULARES, como siempre.
+    // Costo de cada pedido: Precio PY (USD) × 1,10 × dólar de la fecha del pedido. El dólar sale de las
+    // columnas "Fecha consulta" + "Cotizacion DOLAR" de la propia hoja PEDIDOS o, si no están ahí, de una hoja
+    // DOLAR aparte. Sin ninguna de las dos, se usa la columna Costo de PEDIDOS (dólar de hoy) como siempre.
     let pedidos = null;
+    let filasPedidos = null;
     try {
-      const tablePedidos = await fetchHojaJSON(sheetId, 'PEDIDOS');
-      pedidos = pedidosDesdeFilas(tablaAAOA(tablePedidos));
+      filasPedidos = tablaAAOA(await fetchHojaJSON(sheetId, 'PEDIDOS'));
     } catch (e) { /* sin esta hoja, se sigue con el costo único de TITULARES */ }
+    let listaDolar = filasPedidos ? dolarPorFechaDesdeFilas(filasPedidos, ALIAS_FECHA_DOLAR_EN_PEDIDOS) : null;
+    if (!listaDolar){
+      for (const nombreHoja of NOMBRES_HOJA_DOLAR){
+        try {
+          listaDolar = dolarPorFechaDesdeFilas(tablaAAOA(await fetchHojaJSON(sheetId, nombreHoja)));
+          if (listaDolar) break;
+        } catch (e) { /* esta variante de nombre no existe: se prueba la siguiente */ }
+      }
+    }
+    if (filasPedidos) pedidos = pedidosDesdeFilas(filasPedidos, listaDolar);
 
     // Gastos mensuales grupales: opcional — si la hoja todavía no existe en el Google Sheet,
     // el reporte sigue funcionando igual que siempre, solo sin la línea de "Ganancia real final".
@@ -977,6 +1057,19 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     return !!n && n.includes(PALABRA_REEMBOLSO) && !n.includes('devoluc');
   }
 
+  // ¿Esta venta salió por FLEX (envío que pagás vos por fuera de Meli)? Dos señales juntas:
+  //  1) "Descuentos y bonificaciones" cargado: Meli te bonifica el envío flex.
+  //  2) Forma de entrega = Flex. Desde diciembre Meli también bonifica parte del envío en los despachos
+  //     por Correo / punto de despacho (donde Meli SÍ te cobra el envío: "Costos de envío" cargado y ya
+  //     descontado dentro de "Total (ARS)"). Esas ventas llevan bonificación pero NO son flex: sin esta
+  //     segunda condición se les restaba un costo flex que nunca pagaste y la rentabilidad salía de menos.
+  // Si el reporte no trae "Forma de entrega", se usa solo la bonificación (criterio anterior).
+  function ventaUsoFlex(f){
+    if (f['Descuentos y bonificaciones'] == null) return false;
+    if (f['_formaEntrega'] != null && !/flex/i.test(f['_formaEntrega'])) return false;
+    return true;
+  }
+
   // Costo logístico (flex) de una venta excluida (cancelada / devuelta / reembolsada): si esa
   // venta salió por FLEX, el envío ya se pagó aunque la venta no se haya concretado, así que es
   // un costo real. "Salió por flex" = la Forma de entrega es Flex Y tiene "Descuentos y
@@ -987,8 +1080,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // hay (p. ej. porque el cruce con Cobros la salteó por estar cancelada), el tarifario por
   // código postal. Sin tarifa para ese CP devuelve null ("no hay costo logístico").
   function costoLogisticoVentaExcluida(f, logisticaPorCP){
-    if (f['Descuentos y bonificaciones'] == null) return null;
-    if (f['_formaEntrega'] != null && !/flex/i.test(f['_formaEntrega'])) return null;
+    if (!ventaUsoFlex(f)) return null;
     if (typeof f['Costo flex'] === 'number' && f['Costo flex'] < 0) return -f['Costo flex'];
     const cp = f['_codigoPostal'];
     if (logisticaPorCP && cp && logisticaPorCP[cp] !== undefined){
@@ -1379,11 +1471,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   // Cuando no hay archivo de envíos, se aplica un monto fijo (elegido por el usuario en el
-  // modal) a toda venta que haya usado flex (tiene "Descuentos y bonificaciones" cargado).
+  // modal) a toda venta que haya usado flex (bonificación cargada y forma de entrega Flex; ver ventaUsoFlex).
   function aplicarFlexManual(filas, montoManual){
     let aplicados = 0;
     for (const f of filas){
-      if (f['Descuentos y bonificaciones'] != null){
+      if (ventaUsoFlex(f)){
         f['Costo flex'] = -montoManual;
         f['Total (ARS)'] = f['Total (ARS)'] - montoManual;
         aplicados += 1;
@@ -1419,7 +1511,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     let promedioUsados = 0, porIdUsados = 0, porDireccionUsados = 0, porZonaUsados = 0;
     for (const c of cuentas){
       for (const f of c.filas){
-        if (f['Descuentos y bonificaciones'] == null) continue; // esta venta no usó flex
+        if (!ventaUsoFlex(f)) continue; // esta venta no usó flex
         const idVenta = f['# de venta'];
         let costo = null;
 
@@ -2960,7 +3052,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       // postal de tu Google Sheet, se le pregunta al usuario un monto fijo para aplicar a
       // esas ventas (en vez de dejarlas sin costo de flex descontado).
       if (!costos.logisticaPorCP){
-        const hayFlexIndicado = cuentas.some(c => c.filas.some(f => f['Descuentos y bonificaciones'] != null));
+        const hayFlexIndicado = cuentas.some(c => c.filas.some(f => ventaUsoFlex(f)));
         if (hayFlexIndicado){
           const montoManual = await mostrarModalFlexManual();
           if (montoManual != null){
