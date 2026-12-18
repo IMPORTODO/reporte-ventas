@@ -583,6 +583,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const resultado = { insumos: 0, externos: 0, roturas: 0, impositivos: 0 };
     let algunoEncontrado = false;
     let algunoPromediado = false;
+    const mesesPromediados = [];
     for (const { mes, proporcion } of meses){
       const datosMes = filaMiembro[normalizar(mes)];
       if (datosMes){
@@ -593,12 +594,15 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       } else if (promedioPorMes){
         // Sin datos de este mes puntual — se completa con el promedio de los meses cargados
         algunoPromediado = true;
+        mesesPromediados.push(mes);
         CATEGORIAS.forEach(cat => { resultado[cat] += promedioPorMes[cat] * proporcion; });
       }
     }
     if (!algunoEncontrado && !algunoPromediado) return null;
     resultado.total = CATEGORIAS.reduce((s, cat) => s + resultado[cat], 0);
     resultado.esPromedio = algunoPromediado; // para avisar en el reporte que se usó (total o parcialmente) el promedio
+    resultado.mesesPromediados = mesesPromediados;
+    resultado.cantMesesCargados = mesesCargados.length;
     return resultado;
   }
 
@@ -955,6 +959,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const miembro = fila[idxMiembro];
       const mes = fila[idxMes];
       if (esVacio(miembro) || esVacio(mes)) continue;
+      // Fila cargada pero con todos los gastos vacíos = mes todavía sin datos: no se guarda,
+      // así se completa con el promedio en vez de tomarse como un mes con gasto $0.
+      // (Un 0 escrito a mano sí cuenta como dato.)
+      if (columnas.every(({ idx }) => esVacio(fila[idx]))) continue;
       const totales = { insumos: { c1: 0, c2: 0, c3: 0 }, externos: { c1: 0, c2: 0, c3: 0 }, roturas: { c1: 0, c2: 0, c3: 0 }, impositivos: { c1: 0, c2: 0, c3: 0 } };
       columnas.forEach(({ idx, categoria, cuenta }) => {
         totales[categoria][cuenta] += (parseFloat(fila[idx]) || 0);
@@ -2166,10 +2174,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     filaDE += 1; // fila en blanco de separación
     seccionHeaderDE(filaDE, 'FACTURACIÓN POR CUENTA', 'FFB8894A', 'FFFFFFFF');
     filaDE += 1;
+    const primeraFilaCuentas = filaDE;
     nombresCuentas.forEach((nombreCuenta, i) => {
       filaInfoDE(filaDE, nombreCuenta, { formula: facturacionPorCuentaF[i] }, FMT_MONEY);
       filaDE += 1;
     });
+    // Total de facturación sumando todas las cuentas, debajo del desglose individual
+    filaInfoDE(filaDE, 'TOTAL TODAS LAS CUENTAS', { formula: `SUM(E${primeraFilaCuentas}:E${filaDE - 1})` }, FMT_MONEY);
+    ws.getCell(filaDE, 4).font = { name: FONT, size: 10, bold: true, color: { argb: COLOR_MARCA } };
+    ws.getCell(filaDE, 4).border = { top: { style: 'medium', color: { argb: 'FFB8894A' } }, left: BORDER.left, bottom: BORDER.bottom, right: BORDER.right };
+    ws.getCell(filaDE, 5).border = { top: { style: 'medium', color: { argb: 'FFB8894A' } }, left: BORDER.left, bottom: BORDER.bottom, right: BORDER.right };
+    filaDE += 1;
 
     // ---- Helpers de layout ----
     function seccionHeader(fila, texto, fillColor, fontColor){
@@ -2288,10 +2303,23 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     let gastosTotalF = '0';
     if (gastoGrupalInfo && gastoGrupalInfo.total != null){
       const tituloGastos = gastoGrupalInfo.esPromedio
-        ? 'GASTOS MENSUALES (mes sin datos propios — completado con el promedio)'
+        ? 'GASTOS MENSUALES (incluye meses completados con el promedio)'
         : 'GASTOS MENSUALES';
       seccionHeader(fila, tituloGastos, 'FF3D6B54', 'FFFFFFFF');
       fila += 1;
+      const promediados = gastoGrupalInfo.mesesPromediados || [];
+      if (promediados.length){
+        const lista = promediados.map(m => m.charAt(0).toUpperCase() + m.slice(1));
+        const textoMeses = lista.length === 1 ? lista[0] : lista.slice(0, -1).join(', ') + ' y ' + lista[lista.length - 1];
+        const n = gastoGrupalInfo.cantMesesCargados;
+        ws.mergeCells(fila, 1, fila, 2);
+        const nota = ws.getCell(fila, 1);
+        nota.value = `⚠ Sin datos en GASTOS GRUPALES: ${textoMeses}. Se completó con el promedio de ${n === 1 ? 'el único mes cargado' : `los ${n} meses cargados`}.`;
+        nota.font = { name: FONT, size: 9.5, italic: true, color: { argb: 'FFB3261E' } };
+        nota.alignment = { wrapText: true, vertical: 'middle', indent: 1 };
+        ws.getRow(fila).height = 28;
+        fila += 1;
+      }
       filaPrincipal('Insumos', -gastoGrupalInfo.insumos, FMT_MONEY);
       filaPrincipal('GASTOS EXTERNOS MELI', -gastoGrupalInfo.externos, FMT_MONEY);
       filaPrincipal('Roturas en pedidos', -gastoGrupalInfo.roturas, FMT_MONEY);
@@ -2452,6 +2480,73 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
   function formatearMonedaEntero(n){
     return '$' + Math.round(n).toLocaleString('en-US');
+  }
+
+  // Tabla "Producto | Ventas mensuales promedio" dentro de Análisis general, desde colBase.
+  // Unidades vendidas (sin canceladas/devoluciones, mismo criterio que la rentabilidad) de
+  // todas las cuentas, divididas por los meses que cubre el reporte contados por días
+  // (1/12 al 18/12 = 0,58 meses), así un mes a medias no tira el promedio para abajo.
+  function escribirVentasMensuales(ws, colBase, fuentes, cuentas){
+    const mesesCubiertos = mesesDeVentas(cuentas).reduce((s, m) => s + m.proporcion, 0);
+    const cantMeses = mesesCubiertos > 0 ? Math.round(mesesCubiertos * 100) / 100 : 1;
+    const textoMeses = cantMeses.toLocaleString('es-AR', { maximumFractionDigits: 2 });
+    const unidadesPorProducto = new Map();
+    for (const c of cuentas){
+      for (const f of c.filas){
+        const prod = f['Producto'];
+        if (!prod || esVacio(prod) || esVentaExcluidaDelProducto(f['Estado'])) continue;
+        unidadesPorProducto.set(prod, (unidadesPorProducto.get(prod) || 0) + (Number(f['Unidades']) || 0));
+      }
+    }
+    const productos = [...unidadesPorProducto.entries()].sort((a, b) => b[1] - a[1]).map(e => e[0]);
+
+    const porFuente = fuentes.map(f => {
+      const rango = (campo) => `'${f.nombreHoja}'!$${colLetter(f.col[campo])}$2:$${colLetter(f.col[campo])}$${f.n + 1}`;
+      return { rProducto: rango('Producto'), rUnidades: rango('Unidades'), noExcluida: criterioNoExcluidaExcel(rango('Estado')) };
+    });
+
+    const colProd = colBase, colVal = colBase + 1;
+    const letraProd = colLetter(colProd);
+    ws.getColumn(colProd).width = 40;
+    ws.getColumn(colVal).width = 18;
+
+    ws.mergeCells(3, colProd, 3, colVal);
+    const tCell = ws.getCell(3, colProd);
+    tCell.value = `VENTAS MENSUALES PROMEDIO (${textoMeses} ${cantMeses === 1 ? 'mes' : 'meses'}, contados por días)`;
+    tCell.font = { name: FONT, size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+    tCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLOR_MARCA } };
+    tCell.alignment = { vertical: 'middle', indent: 1 };
+
+    ['Producto', 'Ventas mensuales promedio'].forEach((h, i) => {
+      const c = ws.getCell(4, colProd + i);
+      c.value = h;
+      c.font = HEADER_FONT;
+      c.fill = HEADER_FILL;
+      c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+      c.border = BORDER;
+    });
+
+    if (productos.length === 0){
+      const c = ws.getCell(5, colProd);
+      c.value = 'No hay ventas en este período.';
+      c.font = { name: FONT, size: 10, italic: true, color: { argb: 'FF746B5C' } };
+      return;
+    }
+    productos.forEach((prod, i) => {
+      const r = 5 + i;
+      const cProd = ws.getCell(r, colProd);
+      cProd.value = prod;
+      cProd.font = { name: FONT, size: 10 };
+      cProd.border = BORDER;
+      const partes = porFuente.map(pf => `SUMIFS(${pf.rUnidades},${pf.rProducto},${letraProd}${r},${pf.noExcluida})`);
+      const cVal = ws.getCell(r, colVal);
+      cVal.value = { formula: `(${partes.join('+')})/${cantMeses}` };
+      cVal.font = { name: FONT, size: 10.5, bold: true, color: { argb: COLOR_MARCA } };
+      cVal.numFmt = '#,##0.0';
+      cVal.alignment = { horizontal: 'center' };
+      cVal.border = BORDER;
+      if (i % 2 === 1){ cProd.fill = BAND_FILL; cVal.fill = BAND_FILL; }
+    });
   }
 
   // Escribe el bloque de Existencias DENTRO de una hoja ya existente (Análisis general),
@@ -2649,6 +2744,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const resultado = escribirBloqueExistencias(wsAnalitica, COL_EXISTENCIAS, input.existencias.cruce, input.existencias.fechaCorte, persona, input.existencias.dueño);
       ventasFlexPromedio = resultado.usaronPromedio;
     }
+    // Ventas mensuales promedio: columna G; si está el bloque de Existencias (F:G), pasa a la I
+    escribirVentasMensuales(wsAnalitica, input.existencias ? 9 : 7, fuentes, cuentas);
 
     construirDevoluciones(wb, cuentas, ventasFlexPromedio, 'DEVOL-CANCEL Y FLEX S-ENCONTR', logisticaPorCP);
 
